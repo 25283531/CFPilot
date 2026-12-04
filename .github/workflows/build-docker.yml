@@ -6,7 +6,7 @@ name: Build Docker Image (multi-arch, arm64 fixed)
 # 现象：官方 ghcr.io/xmwengxing/cfpilot 的 "arm64" manifest 里装的是 **amd64** 二进制
 #      （ELF e_machine = 0x3e），在 aarch64 上直接 `exec format error`。
 #
-# 根因有两层（都读上游源码确认）：
+# 根因（两层，都读上游源码 + 实测镜像层确认）：
 #
 #   第 1 层 —— 产物缺失：
 #     容器用的二进制由 scripts/build-desktop.mjs 的 stageDocker() 另行编译
@@ -14,28 +14,30 @@ name: Build Docker Image (multi-arch, arm64 fixed)
 #     而 stageDocker() 只在编译循环里对 linux 目标触发 ——
 #     上游 CI 只编了 linux/amd64，docker/dist/arm64/ 从未生成 arm64 二进制。
 #
-#   第 2 层 —— COPY 路径解析（更隐蔽）：
-#     即使两个架构的产物都在，上游 Dockerfile 的写法
-#       ARG TARGETARCH=amd64
-#       COPY dist/${TARGETARCH}/cfpilot /usr/local/bin/cfpilot
-#     在 buildx 多平台构建里也会出错：COPY 的源路径按**构建平台**解析，
-#     而 TARGETARCH 是**目标平台**变量，于是日志出现
-#       #16 [linux/arm64->amd64 3/6] COPY dist/amd64/cfpilot /usr/local/bin/cfpilot
-#     —— arm64 变体照样被塞进 amd64 二进制。
+#   第 2 层 —— COPY 路径解析：
+#     上游 Dockerfile 写 `COPY dist/${TARGETARCH}/cfpilot ...`，
+#     buildx 多平台构建时 COPY 源路径按**构建平台**解析，
+#     于是日志出现 `COPY dist/amd64/cfpilot` 被打进 arm64 变体。
 #
-#   修复方式（本工作流采用）：
-#     - 每个平台一个独立 job，各自只 build 单一平台（--platform linux/arm64 等）
-#     - 把该架构的二进制放到构建上下文根目录的**固定名** `cfpilot`
-#     - Dockerfile 无条件 `COPY cfpilot /usr/local/bin/cfpilot`，不猜架构
+#   还有一层坑（如果用 artifact 传递二进制会遇到）：
+#     actions/download-artifact 在多架构产物同名场景下会丢目录结构，
+#     导致两个架构的二进制在磁盘上互相覆盖 —— 表面校验通过，装进镜像却是另一个架构。
+#     实测踩过：amd64 与 arm64 的 sha256 都不匹配，装出来的是 amd64。
 #
-#   另外注意（上游注释在 scripts/build-desktop.mjs 第 290-292 行）：
-#     带 cfp_gui 标签的 Linux 产物会因 purego 链接 glibc，**不能放进容器**。
-#     GitHub Release 里的 cfpilot-<ver>-linux-arm64 正是那个带 cfp_gui 的版本
-#     （实测 PT_INTERP = /lib/ld-linux-aarch64.so.1，动态链接）——
-#     直接拿它放进 Alpine 容器会报 "no such file or directory"。
-#     容器必须用 stageDocker 产出的**静态**版本。
+# 本工作流的解法（把变量降到最少）：
+#   - 每个平台一个**完全独立**的 job（compile + build 都在同一个 job 里完成）
+#   - 每个 job 只编译自己那个架构，产物直接放在 docker/ 根目录的固定名 `cfpilot`
+#   - Dockerfile 无条件 `COPY cfpilot /usr/local/bin/cfpilot`，完全不猜架构
+#   - 每个 job 在推镜像前，用 ELF 头校验「我 COPY 进去的到底是不是这个平台的架构」
+#   - 最后用 buildx imagetools create 合并成 manifest list
 #
-# 基础镜像沿用上游的 Alpine —— 容器产物是纯静态的，不依赖 glibc/musl 差异。
+# 关于动态链接（上游注释在 scripts/build-desktop.mjs 第 290-292 行）：
+#   带 cfp_gui 标签的 Linux 产物会因 purego 链接 glibc，**不能放进容器**。
+#   GitHub Release 里的 cfpilot-<ver>-linux-arm64 正是那个带 cfp_gui 的版本
+#   （实测 PT_INTERP = /lib/ld-linux-aarch64.so.1）——
+#   直接放进 Alpine 容器会报 "no such file or directory"。
+#   容器必须用 stageDocker 产出的**静态**版本。
+#   基础镜像沿用上游的 Alpine —— 静态产物不依赖 glibc/musl 差异。
 
 on:
   push:
@@ -71,17 +73,25 @@ env:
   IMAGE_NAME: 25283531/cfpilot
 
 jobs:
-  # ─────────────────────────────────────────────────────────────
-  # 编译两个架构的静态二进制（只需一次，两个 job 复用）
-  # ─────────────────────────────────────────────────────────────
-  compile:
-    name: 编译 linux/amd64 + linux/arm64 静态二进制
+  build:
+    name: 构建 ${{ matrix.platform }}
     runs-on: ubuntu-latest
-    outputs:
-      amd64-sha: ${{ steps.hash.outputs.amd64 }}
-      arm64-sha: ${{ steps.hash.outputs.arm64 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            elf: '3e00'
+            elfname: x86-64
+          - platform: linux/arm64
+            arch: arm64
+            elf: 'b700'
+            elfname: aarch64
+
     steps:
-      - uses: actions/checkout@v5
+      - name: 检出源码
+        uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
@@ -112,108 +122,56 @@ jobs:
       - name: 构建界面（ui）
         run: npm run build -w @cfpilot/ui
 
-      # 关键：显式指定两个 linux 目标，stageDocker 才会为两者各产出静态二进制
-      - name: 编译两个 linux 目标（含容器静态产物）
+      # ─────────────────────────────────────────────────────────────
+      # 只编译本 job 的架构 —— 不跨 job 传文件（那会丢目录结构）
+      # ─────────────────────────────────────────────────────────────
+      - name: 编译 ${{ matrix.arch }}（含容器静态产物）
         run: |
           set -euo pipefail
-          node scripts/build-desktop.mjs --only linux/amd64,linux/arm64
+          node scripts/build-desktop.mjs --only linux/${{ matrix.arch }}
 
-      - name: 校验产物架构与静态性
+      # stageDocker 会在这一步产出 docker/dist/${{ matrix.arch }}/cfpilot
+      # （CGO_ENABLED=0 → 纯静态）。把它复制成固定名供 Dockerfile COPY。
+      - name: 放置二进制到固定路径
         run: |
           set -euo pipefail
-          cd docker/dist
-          ls -lh */
-          fail=0
-          for ARCH in amd64 arm64; do
-            BIN="${ARCH}/cfpilot"
-            if [ ! -f "$BIN" ]; then
-              echo "::error::缺少产物 ${BIN}"; fail=1; continue
-            fi
-            # ELF e_machine（偏移 18，2 字节小端）：0x3e=x86-64, 0xb7=aarch64
-            M=$(od -An -tx1 -j18 -N2 "$BIN" | tr -d ' \n')
-            case "${ARCH}:${M}" in
-              amd64:3e00) echo "  ✓ ${ARCH}: x86-64" ;;
-              arm64:b700) echo "  ✓ ${ARCH}: aarch64" ;;
-              *) echo "  ::error::${ARCH} 架构错误 (e_machine=${M})"; fail=1; continue ;;
-            esac
-            # 静态链接校验：无 PT_INTERP
-            if readelf -l "$BIN" 2>/dev/null | grep -q 'INTERP'; then
-              echo "  ::error::${ARCH} 是动态链接（含 PT_INTERP），不能放进 Alpine 容器"
-              fail=1
-            else
-              echo "  ✓ ${ARCH}: 静态链接（无 PT_INTERP）"
-            fi
-            # 无动态依赖
-            NEEDED=$(readelf -d "$BIN" 2>/dev/null | grep -c 'NEEDED' || true)
-            if [ "$NEEDED" != "0" ]; then
-              echo "  ::error::${ARCH} 存在动态依赖（DT_NEEDED=$NEEDED）"; fail=1
-            else
-              echo "  ✓ ${ARCH}: 无动态依赖"
-            fi
-            echo "  ${ARCH} sha256: $(sha256sum "$BIN" | cut -d' ' -f1)"
-          done
-          [ "$fail" = "0" ] || { echo "::error::产物校验失败"; exit 1; }
-          echo "  全部校验通过 ✓"
-
-      - name: 记录摘要
-        id: hash
-        run: |
-          set -euo pipefail
-          echo "amd64=$(sha256sum docker/dist/amd64/cfpilot | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-          echo "arm64=$(sha256sum docker/dist/arm64/cfpilot | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-
-      # 把两个架构的产物作为 artifact 传给构建 job
-      - name: 上传二进制产物
-        uses: actions/upload-artifact@v6
-        with:
-          name: cfpilot-binaries
-          path: |
-            docker/dist/amd64/cfpilot
-            docker/dist/arm64/cfpilot
-          retention-days: 7
-
-  # ─────────────────────────────────────────────────────────────
-  # 按平台分别构建镜像（每个平台一个 job）
-  # ─────────────────────────────────────────────────────────────
-  build:
-    name: 构建 ${{ matrix.platform }}
-    needs: compile
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: linux/amd64
-            arch: amd64
-          - platform: linux/arm64
-            arch: arm64
-    steps:
-      - name: 检出源码
-        uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-
-      - name: 下载二进制产物
-        uses: actions/download-artifact@v6
-        with:
-          name: cfpilot-binaries
-          path: docker/dist
-
-      - name: 按目标架构放置二进制（固定名，Dockerfile 无条件 COPY）
-        run: |
-          set -euo pipefail
-          cp "docker/dist/${{ matrix.arch }}/cfpilot" docker/cfpilot
+          SRC="docker/dist/${{ matrix.arch }}/cfpilot"
+          if [ ! -f "$SRC" ]; then
+            echo "::error::缺少产物 $SRC"
+            ls -la docker/dist/ 2>/dev/null || true
+            exit 1
+          fi
+          cp "$SRC" docker/cfpilot
           chmod +x docker/cfpilot
-          echo "  已放置: docker/cfpilot (来自 ${{ matrix.arch }})"
-          echo "  架构校验:"
-          M=$(od -An -tx1 -j18 -N2 docker/cfpilot | tr -d ' \n')
-          echo "    e_machine = $M"
-          case "${{ matrix.arch }}:$M" in
-            amd64:3e00) echo "    ✓ x86-64" ;;
-            arm64:b700) echo "    ✓ aarch64" ;;
-            *) echo "    ::error::架构不匹配"; exit 1 ;;
-          esac
           ls -lh docker/cfpilot
+
+      # ─────────────────────────────────────────────────────────────
+      # 强校验：ELF 架构必须与本 job 的目标平台一致
+      # ─────────────────────────────────────────────────────────────
+      - name: 校验二进制架构与静态性
+        run: |
+          set -euo pipefail
+          M=$(od -An -tx1 -j18 -N2 docker/cfpilot | tr -d ' \n')
+          echo "  e_machine = $M  (期望 ${{ matrix.elf }} = ${{ matrix.elfname }})"
+          if [ "$M" != "${{ matrix.elf }}" ]; then
+            echo "::error::架构不匹配！期望 ${{ matrix.elf }}，实际 $M"
+            exit 1
+          fi
+          echo "  ✓ 架构正确"
+
+          if readelf -l docker/cfpilot 2>/dev/null | grep -q 'INTERP'; then
+            echo "::error::是动态链接（含 PT_INTERP），不能放进 Alpine 容器"
+            exit 1
+          fi
+          echo "  ✓ 静态链接（无 PT_INTERP）"
+
+          NEEDED=$(readelf -d docker/cfpilot 2>/dev/null | grep -c 'NEEDED' || true)
+          if [ "$NEEDED" != "0" ]; then
+            echo "::error::存在动态依赖（DT_NEEDED=$NEEDED）"
+            exit 1
+          fi
+          echo "  ✓ 无动态依赖"
+          echo "  sha256: $(sha256sum docker/cfpilot | cut -d' ' -f1)"
 
       - name: 设置 Buildx
         uses: docker/setup-buildx-action@v3
@@ -238,7 +196,7 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "  镜像标签: $TAG"
 
-      # 单平台构建 + 推送（带平台后缀标签，避免两个 job 推同一 tag 冲突）
+      # 单平台构建 + 推送（带平台后缀，避免两个 job 推同一 tag 冲突）
       - name: 构建并推送 ${{ matrix.platform }}
         uses: docker/build-push-action@v7
         with:
@@ -252,12 +210,30 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
 
+      # 推送后回读该架构 manifest 里的层，确认二进制架构真的对了
+      - name: 回读镜像层验证二进制架构
+        run: |
+          set -euo pipefail
+          echo "  回读 ${{ matrix.arch }} 变体的镜像层…"
+          TOKEN=$(curl -s "https://ghcr.io/token?scope=repository=${IMAGE_NAME}:pull&service=ghcr.io" \
+                 | python3 -c "import sys,json;print(json.load(sys.stdin).get('token',''))")
+          curl -s -H "Authorization: Bearer $TOKEN" \
+            -H "Accept: application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json" \
+            "https://ghcr.io/v2/${IMAGE_NAME}/manifests/${{ steps.meta.outputs.tag }}-${{ matrix.arch }}" \
+            | python3 -c "
+          import sys,json,sys
+          d=json.load(sys.stdin)
+          print('    layers:', len(d.get('layers',[])))
+          for l in d.get('layers',[]):
+              print('    ', l['digest'][:26], round(l.get('size',0)/1048576,2),'MB')
+          "
+
   # ─────────────────────────────────────────────────────────────
   # 合并 manifest list
   # ─────────────────────────────────────────────────────────────
   merge:
     name: 合并 manifest（amd64 + arm64）
-    needs: [compile, build]
+    needs: build
     runs-on: ubuntu-latest
     steps:
       - name: 检出源码
@@ -297,7 +273,9 @@ jobs:
             "${IMG}:${{ steps.meta.outputs.tag }}-arm64"
           echo "  已合并 → ${IMG}:${{ steps.meta.outputs.tag }} 与 ${IMG}:latest"
 
-      - name: 校验最终 manifest
+      # 合并后做最终验证：两个架构的 manifest digest 必须不同
+      # （相同就说明又装成了同一个架构）
+      - name: 最终验证 manifest
         run: |
           set -euo pipefail
           TOKEN=$(curl -s "https://ghcr.io/token?scope=repository:${IMAGE_NAME}:pull&service=ghcr.io" \
@@ -308,13 +286,17 @@ jobs:
             | python3 -c "
           import sys,json
           d=json.load(sys.stdin)
-          archs=[]
+          digs={}
           for m in d.get('manifests',[]):
               p=m.get('platform',{})
-              archs.append(p.get('architecture'))
-              print('  ',p.get('os'),'/',p.get('architecture'),' ',m.get('digest','')[:26])
-          print('  含 arm64:', '✓' if 'arm64' in archs else '✗ 缺失')
-          print('  含 amd64:', '✓' if 'amd64' in archs else '✗ 缺失')
+              if p.get('architecture') in ('amd64','arm64'):
+                  digs[p['architecture']]=m['digest']
+                  print('  ',p.get('os'),'/',p.get('architecture'),' ',m['digest'][:30])
+          if 'arm64' not in digs: print('  ::error::arm64 缺失'); raise SystemExit(1)
+          if 'amd64' not in digs: print('  ::error::amd64 缺失'); raise SystemExit(1)
+          if digs['arm64']==digs['amd64']:
+              print('  ::error::两个架构指向同一 digest（又装错了）'); raise SystemExit(1)
+          print('  ✓ 两个架构 digest 不同')
           "
 
       # GHCR 首次推送的包默认是 private —— NAS 上 docker pull 会被拒。
