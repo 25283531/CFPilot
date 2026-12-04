@@ -1,0 +1,214 @@
+name: Build Docker Image (multi-arch, arm64 fixed)
+
+# ─────────────────────────────────────────────────────────────
+# 修复上游 docker 镜像的 arm64 问题
+# ─────────────────────────────────────────────────────────────
+# 现象：官方 ghcr.io/xmwengxing/cfpilot 的 "arm64" manifest 里装的是 **amd64** 二进制
+#      （ELF e_machine = 0x3e），在 aarch64 上直接 `exec format error`。
+#
+# 根因（读上游 scripts/build-desktop.mjs 源码确认）：
+#   容器产物由 `stageDocker()` 另行编译 —— `CGO_ENABLED=0` + **不带 cfp_gui 标签**
+#   → 纯静态二进制，放进 `docker/dist/${goarch}/cfpilot`，供 Dockerfile COPY。
+#   而 `stageDocker()` 只在编译循环里对 `t.goos === 'linux' && !meshVariant` 触发，
+#   也就是说 —— 上游 CI 只编了 linux/amd64 目标，
+#   于是 `docker/dist/arm64/` 里根本没生成 arm64 二进制，
+#   而 arm64 的 manifest 照样引用 `dist/arm64/cfpilot`，
+#   buildx 便把 amd64 的产物（或空目录）打进了 arm64 镜像。
+#
+#   已逐版本核实，arm64 变体全部损坏：
+#     latest / 0.72.0 / 0.70.0 / 0.60.0-beta.3 / 0.50.0 / 0.43.0 / 0.33.7 / 0.30.3
+#
+# 另有一处易踩的坑（上游注释在 scripts/build-desktop.mjs 第 290-292 行写明）：
+#   带 `cfp_gui` 标签的 Linux 产物会因 purego 链接 glibc，**不能放进容器**。
+#   GitHub Release 里的 `cfpilot-<ver>-linux-arm64` 正是这个带 cfp_gui 的版本
+#   （实测 PT_INTERP = /lib/ld-linux-aarch64.so.1，动态链接）——
+#   直接拿它放进 Alpine 容器会报 "no such file or directory"（缺 glibc 加载器）。
+#   容器必须用 stageDocker 产出的**静态**版本。
+#
+# 本工作流的做法：
+#   1. 显式编译 linux/amd64 与 linux/arm64 两个目标
+#      → stageDocker 会为两者各产出一份 CGO_ENABLED=0 的静态二进制
+#      → docker/dist/amd64/cfpilot 与 docker/dist/arm64/cfpilot 各自到位
+#   2. 校验每份产物的 ELF e_machine（不能只看文件名）与静态性（无 PT_INTERP / 无 DT_NEEDED）
+#   3. buildx 同时装配 amd64 + arm64 镜像，推到 ghcr.io/25283531/cfpilot
+#
+# 基础镜像沿用上游的 Alpine —— 因为容器产物是纯静态的，不依赖 glibc/musl 差异。
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-docker.yml'
+      - 'docker/**'
+      - 'packages/desktop/**'
+      - 'packages/ui/**'
+      - 'packages/worker-core/**'
+      - 'scripts/build-desktop.mjs'
+      - 'scripts/gen-desktop-icons.mjs'
+      - 'package.json'
+      - 'package-lock.json'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '镜像标签（留空则用 package.json 的版本 + git hash）'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  build:
+    name: Build & push amd64 + arm64
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: 安装 Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: 安装 Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.27'
+          cache-dependency-path: packages/desktop/go.sum
+
+      - name: 安装依赖
+        run: npm ci
+
+      # ─────────────────────────────────────────────────────────────
+      # 关键：显式指定两个 linux 目标，stageDocker 才会为两者各产出静态二进制
+      # ─────────────────────────────────────────────────────────────
+      - name: 编译 linux/amd64 与 linux/arm64（含容器静态产物）
+        run: |
+          set -euo pipefail
+          node scripts/build-desktop.mjs --only linux/amd64,linux/arm64
+
+      # ─────────────────────────────────────────────────────────────
+      # 校验产物：架构正确 + 确实是静态链接
+      # ─────────────────────────────────────────────────────────────
+      - name: 校验产物架构与静态性
+        run: |
+          set -euo pipefail
+          cd docker/dist
+          ls -lh */
+
+          fail=0
+          for ARCH in amd64 arm64; do
+            BIN="${ARCH}/cfpilot"
+            if [ ! -f "$BIN" ]; then
+              echo "::error::缺少产物 ${BIN}"
+              fail=1
+              continue
+            fi
+
+            # --- 读 ELF e_machine（偏移 18，2 字节小端）---
+            # 0x3e = x86-64 (amd64)，0xb7 = aarch64 (arm64)
+            M=$(od -An -tx1 -j18 -N2 "$BIN" | tr -d ' \n')
+            case "${ARCH}:${M}" in
+              amd64:3e00) echo "  ✓ ${ARCH}: x86-64" ;;
+              arm64:b700) echo "  ✓ ${ARCH}: aarch64" ;;
+              *) echo "  ::error::${ARCH} 架构错误 (e_machine=${M})"; fail=1; continue ;;
+            esac
+
+            # --- 校验静态链接：无 PT_INTERP ---
+            # 静态产物没有 .interp 段；动态产物会带 /lib/ld-linux-*.so.1
+            if readelf -l "$BIN" 2>/dev/null | grep -q 'INTERP'; then
+              echo "  ::error::${ARCH} 是动态链接（含 PT_INTERP），不能放进 Alpine 容器"
+              readelf -l "$BIN" | grep -A1 'INTERP' | head -3
+              fail=1
+            else
+              echo "  ✓ ${ARCH}: 静态链接（无 PT_INTERP）"
+            fi
+
+            # --- 校验无 DT_NEEDED 动态依赖 ---
+            NEEDED=$(readelf -d "$BIN" 2>/dev/null | grep -c 'NEEDED' || true)
+            if [ "$NEEDED" != "0" ]; then
+              echo "  ::error::${ARCH} 存在动态依赖（DT_NEEDED=$NEEDED）"
+              readelf -d "$BIN" | grep 'NEEDED' | head -5
+              fail=1
+            else
+              echo "  ✓ ${ARCH}: 无动态依赖"
+            fi
+          done
+
+          [ "$fail" = "0" ] || { echo "::error::产物校验失败"; exit 1; }
+          echo "  全部校验通过 ✓"
+
+      - name: 设置 Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: 登录 GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 推导标签
+        id: meta
+        run: |
+          set -euo pipefail
+          PKGVER=$(node -p "require('./package.json').version")
+          if [ -n "${{ inputs.version }}" ]; then
+            TAG="${{ inputs.version }}"
+          else
+            TAG="${PKGVER}-$(git rev-parse --short HEAD)"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "  包版本 : $PKGVER"
+          echo "  镜像标签: $TAG"
+
+      - name: 构建并推送（linux/amd64 + linux/arm64）
+        uses: docker/build-push-action@v7
+        with:
+          context: ./docker
+          file: ./docker/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.tag }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: 校验推送产物的 arm64 manifest
+        run: |
+          set -euo pipefail
+          echo "拉取 arm64 manifest 校验："
+          TOKEN=$(curl -s "https://ghcr.io/token?scope=repository:${IMAGE_NAME}:pull&service=ghcr.io" \
+                 | python3 -c "import sys,json;print(json.load(sys.stdin).get('token',''))")
+          curl -s -H "Authorization: Bearer $TOKEN" \
+            -H "Accept: application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json" \
+            "https://ghcr.io/v2/${IMAGE_NAME}/manifests/latest" \
+            | python3 -c "
+          import sys,json
+          d=json.load(sys.stdin)
+          ok=False
+          for m in d.get('manifests',[]):
+              p=m.get('platform',{})
+              print('  ',p.get('os'),p.get('architecture'),m.get('digest','')[:26])
+              if p.get('architecture')=='arm64': ok=True
+          print('  arm64 manifest:', '✓ 存在' if ok else '✗ 缺失')
+          "
+
+      - name: 摘要
+        run: |
+          echo "✅ 镜像已推送："
+          echo "  ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.tag }}"
+          echo "  ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest"
+          echo
+          echo "NAS 拉取："
+          echo "  docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest"
