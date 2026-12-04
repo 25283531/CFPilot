@@ -60,7 +60,10 @@ permissions:
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
+  # ⚠️ 仓库名必须全小写 —— GitHub 仓库名是 CFPilot，但 GHCR 的镜像引用
+  # 不允许大写字母（`invalid tag "ghcr.io/25283531/CFPilot:...": repository name must be lowercase`）。
+  # 所以这里用固定的 cfpilot，而不是 ${{ github.repository }}。
+  IMAGE_NAME: cfpilot
 
 jobs:
   build:
