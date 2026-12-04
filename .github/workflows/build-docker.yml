@@ -60,10 +60,13 @@ permissions:
 
 env:
   REGISTRY: ghcr.io
-  # ⚠️ 仓库名必须全小写 —— GitHub 仓库名是 CFPilot，但 GHCR 的镜像引用
-  # 不允许大写字母（`invalid tag "ghcr.io/25283531/CFPilot:...": repository name must be lowercase`）。
-  # 所以这里用固定的 cfpilot，而不是 ${{ github.repository }}。
-  IMAGE_NAME: cfpilot
+  # ⚠️ 镜像名必须是「owner/包名」全小写形式。
+  #   - 用 ${{ github.repository }} 会带上大写的 CFPilot → buildx 报
+  #     "invalid tag ... repository name must be lowercase"；
+  #   - 只写 cfpilot 又会丢掉 owner 前缀，推到 ghcr.io/cfpilot（别人的命名空间）
+  #     → push 时 400 Bad Request。
+  #   所以这里显式写成 25283531/cfpilot。
+  IMAGE_NAME: 25283531/cfpilot
 
 jobs:
   build:
@@ -226,6 +229,30 @@ jobs:
               if p.get('architecture')=='arm64': ok=True
           print('  arm64 manifest:', '✓ 存在' if ok else '✗ 缺失')
           "
+
+      # GHCR 首次推送的包默认是 private —— NAS 上 docker pull 会被拒。
+      # 这里显式改成 public（GHCR 包一旦 public，任何人都能拉你的镜像；
+      # 镜像里不含任何密钥，凭据都在运行时通过面板输入，存在 /data 卷里）。
+      - name: 将 GHCR 包设为 public
+        run: |
+          set -euo pipefail
+          PKG="cfpilot"
+          # GITHUB_TOKEN 只能操作本仓库关联的包，够用了
+          for i in 1 2 3; do
+            CODE=$(curl -s -o /tmp/pkg.json -w "%{http_code}" \
+              -X PATCH \
+              -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/user/packages/container/${PKG}" \
+              -d '{"visibility":"public"}')
+            echo "  尝试 $i -> HTTP $CODE"
+            if [ "$CODE" = "200" ]; then
+              python3 -c "import json;d=json.load(open('/tmp/pkg.json'));print('  可见性:',d.get('visibility'))"
+              break
+            fi
+            cat /tmp/pkg.json | head -c 200; echo
+            sleep 5
+          done
 
       - name: 摘要
         run: |
