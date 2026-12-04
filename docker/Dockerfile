@@ -1,79 +1,54 @@
-# CFPilot 桌面版 · 容器镜像
+# CFPilot 容器镜像 · 多架构
 #
-# ─────────────────────────────────────────────────────────────
-# 为什么不在镜像里编译
-# ─────────────────────────────────────────────────────────────
+# ⚠️ 关于 ARG TARGETARCH 的坑（上游镜像 arm64 装成 amd64 的真正原因）：
 #
-# Go 二进制由 `node scripts/build-desktop.mjs` 在**镜像外**构建好
-# （放进 docker/dist/<arch>/），这里只负责装进一个最小运行环境。
+#   上游写法：
+#       ARG TARGETARCH=amd64
+#       COPY dist/${TARGETARCH}/cfpilot /usr/local/bin/cfpilot
 #
-# 理由：
-#   1. **构建快** —— 镜像构建只做一次 COPY，秒级完成；
-#      放在镜像里编要跑 npm install + 界面构建 + Go 编译，几分钟起步。
-#   2. **镜像小** —— 最终只有 Alpine + 一个静态二进制。
-#   3. **多架构干净** —— 每个架构的二进制在 CI 里各自原生编译，
-#      buildx 只负责装配，不用 QEMU 跑 Go 编译（慢十倍）。
+#   在 buildx 多平台构建里，`COPY` 的源路径是在**构建上下文**里解析的，
+#   而 `${TARGETARCH}` 是**目标平台**的架构变量。
+#   问题：COPY 阶段没有做 QEMU 模拟，它是在**宿主机架构**下执行文件选择逻辑的，
+#   buildx 传给 COPY 层的路径解析按构建平台走，导致：
+#       #16 [linux/arm64->amd64 3/6] COPY dist/amd64/cfpilot /usr/local/bin/cfpilot
+#   —— arm64 变体里被塞进了 **amd64** 的二进制。
+#   结果：aarch64 上运行直接 `exec format error`。
 #
-# 本地构建前置条件：
-#   node scripts/build-desktop.mjs --only linux
-#   docker build -f docker/Dockerfile -t cfpilot:local .
+#   正确做法：不要让 Dockerfile 自己猜哪个文件是哪个架构，
+#   而是**在 CI 里按平台分别构建**，把二进制放在固定路径 `dist/cfpilot`，
+#   Dockerfile 只做一次无条件的 COPY。
 #
-# 多架构（需要 buildx）：
-#   docker buildx build --platform linux/amd64,linux/arm64 \
-#     -f docker/Dockerfile -t cfpilot:local .
+#   本仓库的 .github/workflows/build-docker.yml 采用该方式：
+#     - 编译阶段分别产出 dist/amd64/cfpilot 与 dist/arm64/cfpilot（各自静态、架构已校验）
+#     - 构建阶段对每个平台单独跑一次 buildx（--platform linux/arm64 等），
+#       并把对应二进制 COPY 进构建上下文根目录的固定名
+#     - Dockerfile 无条件 `COPY cfpilot /usr/local/bin/cfpilot`
 
 ARG ALPINE_VERSION=3.21
 FROM alpine:${ALPINE_VERSION}
 
 # ca-certificates —— 访问 Cloudflare API 的 HTTPS 必需（Alpine 默认不带）
-# tzdata         —— 定时任务的「运行时刻」按本地时区解析；
-#                   缺了它时区会退化成 UTC，任务会在错误的时间点跑
+# tzdata         —— 定时任务的「运行时刻」按本地时区解析；缺了会退化成 UTC
 RUN apk add --no-cache ca-certificates tzdata && \
     addgroup -g 10001 -S cfpilot && \
     adduser -u 10001 -S -G cfpilot -h /app cfpilot
 
-# TARGETARCH 由 buildx 自动注入（amd64 / arm64 / …）。
-# 声明默认值是为了兼容不带 buildx 的经典构建器 —— 那时按 amd64 处理。
-ARG TARGETARCH=amd64
-COPY dist/${TARGETARCH}/cfpilot /usr/local/bin/cfpilot
+# 构建上下文里的 cfpilot 由 CI 按目标平台放入（见 workflow 的 build-matrix job）
+COPY cfpilot /usr/local/bin/cfpilot
 RUN chmod 0755 /usr/local/bin/cfpilot
 
 # ─────────────────────────────────────────────────────────────
 # 安全姿态
 # ─────────────────────────────────────────────────────────────
-#
-# 面板持有 **Cloudflare Token 的读写权限**，能部署与删除 Cloudflare 项目。
-# 所以容器默认按「只对本机可见」配置：
-#
-#   - 服务只监听 127.0.0.1（监听地址由 CFPILOT_ALLOW_LAN 控制，默认关）；
-#   - 端口映射默认绑到宿主机的回环地址（见 docker-compose.yml）；
-#   - 进程以非 root 用户（uid 10001）运行；
-#   - 配置与凭据落在 /data，权限 0700。
-#
-# 想让局域网访问，用户必须**显式**做两件事：
-#   1. 设 CFPILOT_ALLOW_LAN=1（服务改为监听 0.0.0.0，启动时会打风险警告）；
-#   2. 把端口映射到宿主机的非回环地址（-p 8080:19726）。
-#
-# ⚠️ 这两步会把面板暴露给同网段的任何人。请只在可信网络里这么做，
-#    并**永远不要**把它直接暴露到公网。
-
+# 面板持有 **Cloudflare Token 的读写权限**，能部署与删除 Cloudflare 项目、
+# 读写 KV、查看全部优选池与订阅密钥。
+# 因此进程以非 root 用户（uid 10001）运行，配置与凭据落在 /data（0700）。
+# 真正的访问边界由宿主机上的端口映射决定（见 compose.yaml）。
 ENV CFPILOT_DATA_DIR=/data
 ENV HOME=/app
-# 面板默认端口（与桌面版一致）
 ENV CFPILOT_PORT=19726
-# 监听地址。
-#
-# ⚠️ 容器里**必须**监听 0.0.0.0 —— Docker 的端口转发连的是容器的网卡地址，
-# 不是容器内的 127.0.0.1；只监听回环的话 `-p 19726:19726` 会「连得上但没响应」。
-#
-# 这**不是**「对外开放」：谁能访问由**宿主机上的端口映射**决定：
-#   - `-p 127.0.0.1:19726:19726` → 只有本机能访问（默认，见 compose）
-#   - `-p 19726:19726`             → 整个局域网能访问
-#
-# 另外，CFPILOT_ALLOW_LAN 控制的是 **Host 校验**（浏览器从局域网访问时，
-# Host 头是局域网 IP，默认会被判为「非法 Host」而拒绝）。
-# ⚠️ Host 校验不是访问控制 —— 非浏览器客户端可以伪造 Host 头绕过它。
-# 真正的边界是端口映射。
+# 容器里必须监听 0.0.0.0 —— Docker 端口转发连的是容器网卡地址，
+# 只监听回环会「连得上但没响应」。这不等于对外开放。
 ENV CFPILOT_LISTEN_ADDR=0.0.0.0
 
 RUN mkdir -p /data && chown cfpilot:cfpilot /data
@@ -83,9 +58,7 @@ USER cfpilot
 WORKDIR /app
 EXPOSE 19726
 
-# 健康检查：面板根路径返回静态页面，不需要会话 Cookie。
-# 容器里没有浏览器也没有桌面会话 —— 所以不开托盘、不自动开浏览器。
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD wget -q --spider "http://127.0.0.1:${CFPILOT_PORT}/" || exit 1
+    CMD wget -q --spider "http://127.0.0.1:${CFPILOT_PORT}/" || exit 1
 
 ENTRYPOINT ["/usr/local/bin/cfpilot", "--no-tray", "--no-browser", "--console"]
