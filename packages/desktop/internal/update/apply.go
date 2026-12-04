@@ -93,6 +93,21 @@ func ApplyUpdate(newFile string) (oldPath string, err error) {
 		}
 	}
 
+	// 2.5 补上执行位。
+	//
+	// 下载端用 os.Create(targetPath) 落盘（见 update.go 的 Download），
+	// 权限是 0666 & ^umask = 0644 —— **没有执行位**。
+	// rename / copy 都原样保留源文件的权限，于是搬到位的新程序不可执行：
+	//   - 后续 SpawnUpdateHelper 用 exec.Command(self) 启动新版 → EACCES
+	//   - 就算 helper 侥幸起来了，新版自己也 exec 不了
+	//
+	// Windows / macOS 不依赖 POSIX 执行位，所以这个缺陷在那边不暴露，
+	// 只有 Linux（含本项目的容器部署）会中招。
+	// 这里在换入后统一补 0755，确保新版可执行。
+	// 补执行位失败不阻断更新：新程序已经就位，
+	// 让调用方看到「替换完成但自动重启失败」并给出恢复指引。
+	_ = os.Chmod(exe, 0o755)
+
 	// 3. 若随更新下载了 WebView2Loader.dll，放到 exe 同目录。
 	//
 	// 这一步是**尽力而为**：放不进去（权限 / 占用）也不回滚 ——

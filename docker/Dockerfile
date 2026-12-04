@@ -65,7 +65,23 @@ RUN chmod 0755 /usr/local/bin/cfpilot && \
 # gcompat 提供 /lib/ld-linux-aarch64.so.1（一个 musl 之上的 glibc 兼容层），
 # 实测 0.72.1 的桌面版产物在 Alpine + gcompat 下能正常启动并提供面板服务。
 # 它只影响自更新换进来的新二进制；镜像自带的静态产物本来就不需要它。
+#
+# ⚠️ 还有一个**执行位**问题（上游的缺陷，Linux 桌面版同样中招）：
+#   update.Download 用 os.Create(targetPath) 落盘，权限是 0644（无执行位）。
+#   apply.go 的 rename-swap 把这个文件**原样**搬到 /usr/local/bin/cfpilot，
+#   搬完的新程序没有 +x → exec 时报 "Permission denied"。
+#   上游全仓没有任何 chmod（Windows/macOS 不依赖执行位，所以没暴露）。
+#
+#   解决办法：用一个 wrapper 启动。wrapper 每次启动前把主程序补上 0755，
+#   再 exec 它。这样无论主程序是被镜像装进去的、还是被自更新换进来的，
+#   执行位都会被修正 —— 上游哪天修了 chmod，wrapper 也只是多一次 chmod，无害。
 # ─────────────────────────────────────────────────────────────
+
+# 启动包装器：确保主程序有执行位后再 exec。
+# 用 exec 是为了不引入多余的父进程（PID 1 信号传递、优雅退出都依赖这点）。
+COPY entrypoint.sh /usr/local/bin/cfpilot-entrypoint
+RUN chmod 0755 /usr/local/bin/cfpilot-entrypoint && \
+    chown root:root /usr/local/bin/cfpilot-entrypoint
 
 # ─────────────────────────────────────────────────────────────
 # 安全姿态
@@ -91,4 +107,4 @@ EXPOSE 19726
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD wget -q --spider "http://127.0.0.1:${CFPILOT_PORT}/" || exit 1
 
-ENTRYPOINT ["/usr/local/bin/cfpilot", "--no-tray", "--no-browser", "--console"]
+ENTRYPOINT ["/usr/local/bin/cfpilot-entrypoint", "--no-tray", "--no-browser", "--console"]
